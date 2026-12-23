@@ -17,6 +17,7 @@ import (
 	"github.com/fdsouvenir/gmcli/internal/gm"
 	"github.com/fdsouvenir/gmcli/internal/paths"
 	"github.com/fdsouvenir/gmcli/internal/store"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 )
 
 const maxCookieInputBytes = 1 << 20
@@ -194,6 +195,48 @@ func runAuth(cmd *cobra.Command, deps authDeps, report authReporter, opts authOp
 	ctx, cancel := signalContext(cmd.Context())
 	defer cancel()
 
+	paired := false
+	pair := func(cookies map[string]string, attest func(context.Context) (*libgm.BotGuardToken, error)) error {
+		paired = true
+		layout, err := resolveLayout()
+		if err != nil {
+			return err
+		}
+		logger := newLogger()
+
+		if err := invalidatePairingHealth(ctx, layout); err != nil {
+			return err
+		}
+		report.emit(authEvent{Event: authEventValidating})
+		report.text("Validating Google Account session...")
+		pairOpts := gm.PairOptions{ForceNew: opts.forceNew, ExpectedAccount: opts.account, Attest: attest}
+		res, err := deps.authenticate(ctx, layout, logger, cookies, pairOpts, func(emoji string) {
+			report.emit(authEvent{Event: authEventEmoji, Emoji: emoji})
+			report.emit(authEvent{Event: authEventWaitingForPhone})
+			report.text(
+				"On your phone, open Google Messages and tap this matching emoji:",
+				"",
+				"    "+emoji,
+				"",
+				"Waiting for confirmation... (Ctrl-C to cancel)",
+			)
+		})
+		if err != nil {
+			return fmt.Errorf("authenticate: %w", err)
+		}
+		report.emit(authEvent{
+			Event:       authEventComplete,
+			Mode:        res.Mode,
+			Account:     res.Account,
+			PhoneID:     res.PhoneID,
+			SessionPath: res.SessionPath,
+		})
+		if !report.json {
+			fmt.Fprintf(cmd.OutOrStdout(), "Google Messages %s for %s. session=%s\n", res.Mode, res.Account, res.SessionPath)
+		}
+		return nil
+
+	}
 	var cookies map[string]string
 	var err error
 	if opts.cookieFile != "" {
@@ -211,10 +254,11 @@ func runAuth(cmd *cobra.Command, deps authDeps, report authReporter, opts authOp
 		report.text(
 			"Opening a temporary sign-in browser...",
 			"Sign in with the Google Account selected under Google Messages → Device pairing on your phone.",
-			"The window will close automatically when sign-in is complete. Ctrl-C cancels.",
+			"The window will close automatically when pairing is complete. Ctrl-C cancels.",
 		)
 		browserCtx, cancelBrowser := context.WithTimeout(ctx, opts.browserTimeout)
 		cookies, err = deps.signIn(browserCtx, browserauth.Options{
+			Complete:       pair,
 			BrowserPath:    opts.browserPath,
 			AccountHint:    opts.account,
 			DevToolsSocket: opts.devToolsSocket,
@@ -231,7 +275,7 @@ func runAuth(cmd *cobra.Command, deps authDeps, report authReporter, opts authOp
 						report.text("Sign-in browser is running. Attach a viewer to " + ev.DevToolsSocket + " (DevTools over a Unix socket).")
 					}
 				case browserauth.StageSignedIn:
-					report.text("Signed in. Closing the browser...")
+					report.text("Signed in. Preparing pairing...")
 				}
 			},
 		})
@@ -244,43 +288,10 @@ func runAuth(cmd *cobra.Command, deps authDeps, report authReporter, opts authOp
 		return err
 	}
 
-	layout, err := resolveLayout()
-	if err != nil {
-		return err
+	if paired {
+		return nil
 	}
-	logger := newLogger()
-
-	if err := invalidatePairingHealth(ctx, layout); err != nil {
-		return err
-	}
-	report.emit(authEvent{Event: authEventValidating})
-	report.text("Validating Google Account session...")
-	pairOpts := gm.PairOptions{ForceNew: opts.forceNew, ExpectedAccount: opts.account}
-	res, err := deps.authenticate(ctx, layout, logger, cookies, pairOpts, func(emoji string) {
-		report.emit(authEvent{Event: authEventEmoji, Emoji: emoji})
-		report.emit(authEvent{Event: authEventWaitingForPhone})
-		report.text(
-			"On your phone, open Google Messages and tap this matching emoji:",
-			"",
-			"    "+emoji,
-			"",
-			"Waiting for confirmation... (Ctrl-C to cancel)",
-		)
-	})
-	if err != nil {
-		return fmt.Errorf("authenticate: %w", err)
-	}
-	report.emit(authEvent{
-		Event:       authEventComplete,
-		Mode:        res.Mode,
-		Account:     res.Account,
-		PhoneID:     res.PhoneID,
-		SessionPath: res.SessionPath,
-	})
-	if !report.json {
-		fmt.Fprintf(cmd.OutOrStdout(), "Google Messages %s for %s. session=%s\n", res.Mode, res.Account, res.SessionPath)
-	}
-	return nil
+	return pair(cookies, nil)
 }
 
 func readCookieInput(path string, stdin io.Reader, allowInsecure bool) ([]byte, error) {

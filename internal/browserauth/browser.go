@@ -18,7 +18,9 @@ import (
 
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/cdproto/page"
+	cdpruntime "github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 )
 
 const (
@@ -29,7 +31,7 @@ const (
 // Progress stages reported by SignIn, in order.
 const (
 	StageBrowserReady = "browser_ready" // the sign-in page is open
-	StageSignedIn     = "signed_in"     // credentials were captured; the browser is closing
+	StageSignedIn     = "signed_in"     // credentials were captured; pairing can begin
 )
 
 // Event is one progress report from SignIn.
@@ -88,6 +90,9 @@ func codedErrorf(code string, format string, args ...any) error {
 
 // Options configures SignIn.
 type Options struct {
+	// Complete runs while the temporary browser is alive, after credentials are captured.
+	Complete func(map[string]string, func(context.Context) (*libgm.BotGuardToken, error)) error
+
 	// BrowserPath selects the Chrome, Chromium or Edge executable; empty
 	// auto-detects.
 	BrowserPath string
@@ -169,7 +174,26 @@ func SignIn(ctx context.Context, opts Options) (cookies map[string]string, err e
 		return nil, browserError(ctx, "browser closed or disconnected before sign-in completed")
 	}
 	progress(Event{Stage: StageSignedIn})
-	return cookies, nil
+	if opts.Complete != nil {
+		err = opts.Complete(cookies, func(ctx context.Context) (*libgm.BotGuardToken, error) {
+			attestCtx, cancel := context.WithTimeout(browserCtx, 30*time.Second)
+			defer cancel()
+			stop := context.AfterFunc(ctx, cancel)
+			defer stop()
+			var result struct {
+				Token string `json:"botguard_token"`
+			}
+			if err := chromedp.Run(attestCtx, chromedp.Evaluate(libgm.BotGuardExtractJS, &result, func(p *cdpruntime.EvaluateParams) *cdpruntime.EvaluateParams { return p.WithAwaitPromise(true) })); err != nil {
+				return nil, errors.New("browser security check could not complete")
+			}
+			token, err := libgm.ParseBotGuardToken(result.Token)
+			if err != nil || token == nil {
+				return nil, errors.New("browser security check returned no usable token")
+			}
+			return token, nil
+		})
+	}
+	return cookies, err
 }
 
 func browserError(ctx context.Context, message string) error {

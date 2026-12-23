@@ -426,6 +426,9 @@ func codeOf(err error) string {
 }
 
 type fakeGaiaClient struct {
+	startTokens []*libgm.BotGuardToken
+	retryErr    error
+
 	configEmail           string
 	fetchErr              error
 	startErr              error
@@ -451,8 +454,12 @@ func (f *fakeGaiaClient) FetchConfig(context.Context) error {
 
 func (f *fakeGaiaClient) ConfigEmail() string { return f.configEmail }
 
-func (f *fakeGaiaClient) StartGaiaPairing(context.Context) (string, *libgm.PairingSession, error) {
+func (f *fakeGaiaClient) StartGaiaPairing(_ context.Context, token *libgm.BotGuardToken) (string, *libgm.PairingSession, error) {
 	f.started = true
+	f.startTokens = append(f.startTokens, token)
+	if token != nil {
+		return f.emoji, &libgm.PairingSession{}, f.retryErr
+	}
 	if f.startErr != nil {
 		return "", nil, f.startErr
 	}
@@ -766,7 +773,7 @@ type blockingGaiaClient struct {
 
 func (f *blockingGaiaClient) FetchConfig(context.Context) error { return nil }
 func (f *blockingGaiaClient) ConfigEmail() string               { return "person@example.com" }
-func (f *blockingGaiaClient) StartGaiaPairing(context.Context) (string, *libgm.PairingSession, error) {
+func (f *blockingGaiaClient) StartGaiaPairing(context.Context, *libgm.BotGuardToken) (string, *libgm.PairingSession, error) {
 	<-f.disconnected
 	return "", nil, context.Canceled
 }
@@ -840,4 +847,65 @@ func testSettingsWithRCS(participantID string) *gmproto.Settings {
 	settings := testSettings(participantID)
 	settings.SIMCards[0].RCSChats = &gmproto.RCSChats{Enabled: true}
 	return settings
+}
+
+func TestAuthenticateGaiaAttestationRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		startErr    error
+		retryErr    error
+		attestErr   error
+		missing     bool
+		nilToken    bool
+		wantCalls   int
+		wantAttests int
+		wantOK      bool
+	}{
+		{name: "challenge retries once", startErr: fmt.Errorf("wrapped: %w", events.ErrAttestationRequired), wantCalls: 2, wantAttests: 1, wantOK: true},
+		{name: "repeated challenge stops", startErr: events.ErrAttestationRequired, retryErr: events.ErrAttestationRequired, wantCalls: 2, wantAttests: 1},
+		{name: "browser failed", startErr: events.ErrAttestationRequired, attestErr: errors.New("private browser detail"), wantCalls: 1, wantAttests: 1},
+		{name: "empty token", startErr: events.ErrAttestationRequired, nilToken: true, wantCalls: 1, wantAttests: 1},
+		{name: "cookie file has no browser", startErr: events.ErrAttestationRequired, missing: true, wantCalls: 1},
+		{name: "other error never attests", startErr: errors.New("permission denied"), wantCalls: 1},
+		{name: "normal path never attests", wantCalls: 1, wantOK: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			layout := testLayout(t)
+			fake := &fakeGaiaClient{configEmail: "person@example.com", emoji: "🦊", phoneID: "phone-1", startErr: tc.startErr, retryErr: tc.retryErr}
+			token := &libgm.BotGuardToken{Token: &gmproto.BotGuardToken{Snapshot: "test"}}
+			attests := 0
+			opts := PairOptions{ForceNew: true}
+			if !tc.missing {
+				opts.Attest = func(context.Context) (*libgm.BotGuardToken, error) {
+					attests++
+					if tc.nilToken {
+						return nil, nil
+					}
+					return token, tc.attestErr
+				}
+			}
+			var auth *libgm.AuthData
+			_, err := authenticateGaia(context.Background(), layout, zerolog.Nop(), testCookies(), opts, func(string) {}, fakeGaiaFactory(fake, &auth))
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("error = %v", err)
+			}
+			if len(fake.startTokens) != tc.wantCalls || attests != tc.wantAttests {
+				t.Fatalf("starts=%d attests=%d", len(fake.startTokens), attests)
+			}
+			if tc.wantCalls == 2 && (fake.startTokens[0] != nil || fake.startTokens[1] != token) {
+				t.Fatal("wrong retry token")
+			}
+			if !tc.wantOK {
+				if fake.finished {
+					t.Fatal("finished failed pairing")
+				}
+				if _, e := os.Stat(layout.Session); !errors.Is(e, os.ErrNotExist) {
+					t.Fatalf("failed pairing saved session: %v", e)
+				}
+			}
+			if err != nil && strings.Contains(err.Error(), "private browser detail") {
+				t.Fatal("leaked browser error")
+			}
+		})
+	}
 }

@@ -720,7 +720,7 @@ func pairErrorf(code string, format string, args ...any) error {
 type gaiaPairingClient interface {
 	FetchConfig(context.Context) error
 	ConfigEmail() string
-	StartGaiaPairing(context.Context) (string, *libgm.PairingSession, error)
+	StartGaiaPairing(context.Context, *libgm.BotGuardToken) (string, *libgm.PairingSession, error)
 	FinishGaiaPairing(context.Context, *libgm.PairingSession) (string, error)
 	ValidateConnection(context.Context) error
 	Connect() error
@@ -740,8 +740,8 @@ func (c *libgmGaiaClient) Connect() error {
 
 // StartGaiaPairing passes the pairing context as libgm's background context
 // too: it only drives the reconnect libgm starts after a successful pairing.
-func (c *libgmGaiaClient) StartGaiaPairing(ctx context.Context) (string, *libgm.PairingSession, error) {
-	return c.Client.StartGaiaPairing(ctx, ctx)
+func (c *libgmGaiaClient) StartGaiaPairing(ctx context.Context, token *libgm.BotGuardToken) (string, *libgm.PairingSession, error) {
+	return c.Client.StartGaiaPairing(ctx, ctx, token)
 }
 
 func (c *libgmGaiaClient) ConfigEmail() string {
@@ -802,6 +802,9 @@ func newGaiaClient(auth *libgm.AuthData, logger zerolog.Logger) gaiaPairingClien
 
 // PairOptions tunes AuthenticateGaia.
 type PairOptions struct {
+	// Attest obtains a fresh token from the active sign-in browser when requested.
+	Attest func(context.Context) (*libgm.BotGuardToken, error)
+
 	// ForceNew creates a new phone pairing even when a Gaia session exists.
 	ForceNew bool
 	// ExpectedAccount, when set, must match the account Google reports for the
@@ -864,7 +867,17 @@ func authenticateGaia(
 	if err := checkExpectedAccount(opts.ExpectedAccount, account); err != nil {
 		return nil, err
 	}
-	emoji, pairing, err := startGaiaPairingWithContext(pairCtx, cli)
+	emoji, pairing, err := startGaiaPairingWithContext(pairCtx, cli, nil)
+	if errors.Is(err, events.ErrAttestationRequired) {
+		if opts.Attest == nil {
+			return nil, pairErrorf(CodePairingFailed, "Google requires browser attestation; run gmcli auth with browser sign-in")
+		}
+		token, attestErr := opts.Attest(pairCtx)
+		if attestErr != nil || token == nil {
+			return nil, pairErrorf(CodePairingFailed, "Google browser security check failed; run gmcli auth again")
+		}
+		emoji, pairing, err = startGaiaPairingWithContext(pairCtx, cli, token)
+	}
 	if err != nil {
 		return nil, describeGaiaPairingError("start", err)
 	}
@@ -897,10 +910,10 @@ type gaiaStartResult struct {
 // on the caller's context. Keep that dependency call behind a selectable
 // boundary so the CLI can honor its deadline and SIGINT. The caller's deferred
 // Disconnect closes an established poll before control returns.
-func startGaiaPairingWithContext(ctx context.Context, cli gaiaPairingClient) (string, *libgm.PairingSession, error) {
+func startGaiaPairingWithContext(ctx context.Context, cli gaiaPairingClient, token *libgm.BotGuardToken) (string, *libgm.PairingSession, error) {
 	result := make(chan gaiaStartResult, 1)
 	go func() {
-		emoji, pairing, err := cli.StartGaiaPairing(ctx)
+		emoji, pairing, err := cli.StartGaiaPairing(ctx, token)
 		result <- gaiaStartResult{emoji: emoji, pairing: pairing, err: err}
 	}()
 	select {

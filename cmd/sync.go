@@ -103,7 +103,7 @@ func runSync(cmd *cobra.Command, follow bool, conversations int, recent int64) e
 	}
 	defer client.Disconnect()
 
-	if resp, err := client.Underlying().ListContacts(ctx); err != nil {
+	if resp, err := client.Underlying().ListContacts(ctx, ""); err != nil {
 		logger.Warn().Err(err).Msg("Contact import failed")
 	} else {
 		validContacts, valid := contactSnapshotRows(resp)
