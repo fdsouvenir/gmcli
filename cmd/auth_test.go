@@ -14,6 +14,7 @@ import (
 
 	"github.com/rs/zerolog"
 	"github.com/spf13/cobra"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 
 	"github.com/fdsouvenir/gmcli/internal/browserauth"
 	"github.com/fdsouvenir/gmcli/internal/gm"
@@ -506,5 +507,42 @@ func TestCancelledBrowserResultDoesNotTouchSavedSession(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "secret") {
 		t.Fatal("browser result leaked cookie values")
+	}
+}
+
+func TestAuthPairsWhileBrowserIsAlive(t *testing.T) {
+	oldFlags := flags
+	t.Cleanup(func() { flags = oldFlags })
+	flags.storeDir = t.TempDir()
+	flags.jsonOut = true
+	alive := false
+	calls := 0
+	cmd := authCmdWithDeps(authDeps{
+		signIn: func(ctx context.Context, opts browserauth.Options) (map[string]string, error) {
+			alive = true
+			defer func() { alive = false }()
+			cookies := map[string]string{"SID": "test"}
+			err := opts.Complete(cookies, func(context.Context) (*libgm.BotGuardToken, error) { return &libgm.BotGuardToken{}, nil })
+			return cookies, err
+		},
+		authenticate: func(ctx context.Context, layout paths.Layout, logger zerolog.Logger, cookies map[string]string, opts gm.PairOptions, render gm.EmojiRenderer) (*gm.PairResult, error) {
+			calls++
+			if !alive || opts.Attest == nil {
+				t.Fatal("browser closed before pairing")
+			}
+			if _, err := opts.Attest(ctx); err != nil {
+				t.Fatal(err)
+			}
+			return &gm.PairResult{Account: "person@example.com", Mode: "gaia", SessionPath: layout.Session}, nil
+		},
+	})
+	cmd.SetArgs([]string{})
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || alive {
+		t.Fatalf("pair calls=%d browser alive=%v", calls, alive)
 	}
 }

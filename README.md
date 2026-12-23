@@ -485,3 +485,11 @@ by default.
 GNU Affero General Public License, version 3 or later. See `LICENSE` for the
 full text and `NOTICE` for the third-party notices required by upstream
 licenses.
+
+### Google pairing security check
+
+When Google requests browser attestation (error 49), `gmcli auth` uses the
+same temporary sign-in browser to complete Google's security check and retries
+pairing once. The browser stays open until pairing finishes; `--browser-timeout`
+also bounds this browser lifetime. A failed check leaves the saved session unchanged.
+With `--cookies-file`, an attestation request requires retrying with browser sign-in.
